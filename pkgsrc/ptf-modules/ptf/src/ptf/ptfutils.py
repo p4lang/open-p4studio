@@ -13,6 +13,10 @@ default_timeout = None  # set by ptf
 default_negative_timeout = None  # set by ptf
 
 
+class ExpectedFailure(AssertionError):
+    """A test observed a specific known failure and can report it as XFAIL."""
+
+
 def gen_xid():
     return random.randrange(1, 0xFFFFFFFF)
 

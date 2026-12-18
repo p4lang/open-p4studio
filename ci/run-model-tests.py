@@ -45,8 +45,8 @@ def report_cases(program: str, reports: Path) -> bool:
             if problem is not None:
                 result = "FAIL"
                 failed = True
-            elif case.find("skipped") is not None:
-                result = "SKIP"
+            elif (skipped := case.find("skipped")) is not None:
+                result = "XFAIL" if skipped.get("type") == "XFAIL" else "SKIP"
             print(f"{result} {program}: {case.attrib['classname']}.{case.attrib['name']}", flush=True)
             if problem is not None:
                 detail = problem.text or problem.get("message") or problem.get("type") or ""
