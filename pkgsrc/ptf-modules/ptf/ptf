@@ -877,6 +877,15 @@ if __name__ == "__main__":
         )
     else:
         runner = unittest.TextTestRunner(verbosity=2)
+
+    class PTFTestResult(runner.resultclass):
+        def addFailure(self, test, err):
+            if issubclass(err[0], ptf.ptfutils.ExpectedFailure):
+                self.addExpectedFailure(test, err)
+            else:
+                super().addFailure(test, err)
+
+    runner.resultclass = PTFTestResult
     test_case_timeout = config["test_case_timeout"]
     run_failures = []
     run_errors = []
