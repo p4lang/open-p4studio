@@ -1297,44 +1297,19 @@ class ExactMatchTimeoutTest(BfRuntimeTest):
         BfRuntimeTest.setUp(self, self.c_id)
         setup_random()
 
-    def clearTable(self, forward_table, target, num_entries):
-        key_list = list()
-        read_success = False
-        max_tries = 20
-        attempt_no = 0
-        # we need to spin here to read back the successfully installed entries from the server
-        # we can't simply attempt to read it once because there is a probability that that request
-        # might fail because, even though the client has got back control after the timed out
-        # entry_add request, the server might still be busy processing one of the entries (from the
-        # timed out entry_add request) and hence might not know about the RPC being cancelled just
-        # yet. Thus the entry_get request might error out as the server would not have closed the
-        # batch yet. Hence spin on this hoping that eventually the server will eventually check
-        # the status of isCancelled() in the entry_add RPC and close the batch
-        while read_success == False and attempt_no < max_tries:
+    def clearTable(self, forward_table, target):
+        # A read can fail while the server finishes closing the timed-out batch.
+        for attempt in range(20):
             try:
-                resp = forward_table.entry_get(target, None, {"from_hw": True})
-                for data, key in resp:
-                    key_list.append(key)
-                read_success = True
-            except gc.BfruntimeRpcException as e:
-                logger.error("Unable to read the entries from the table during attempt number %d, Try again...",
-                             attempt_no)
+                keys = [key for _, key in forward_table.entry_get(target, None, {"from_hw": True})]
+                break
+            except gc.BfruntimeRpcException:
+                if attempt == 19:
+                    raise
                 time.sleep(1)
-                attempt_no = attempt_no + 1
-        if attempt_no == max_tries:
-            logger.info("Unable to read any entries from the table even after %d attempts. Hence assert", max_tries)
-            assert (0)
-        logger.info("Successfully read entries from the table")
-        if len(key_list) == 0 or len(key_list) == num_entries:
-            # This indicates that not even a single entry got added in the table or all entries were added to
-            # the table. We don't want this. We want the request to timeout somewhere mid-way. Hence tune
-            # the timeout that is being passed to the write request
-            logger.error(
-                "Adjust the timeout of entry add RPC so that number of entries successfully added (%d) is not 0 or %d",
-                len(key_list), num_entries)
-            assert (0)
-        logger.info("Deleting %d out of the %d total entries that got added successfully", len(key_list), num_entries)
-        forward_table.entry_del(target, key_list)
+        if keys:
+            forward_table.entry_del(target, keys)
+        return len(keys)
 
     def runTest(self):
         if testutils.test_param_get("target") == "hw":
@@ -1373,17 +1348,24 @@ class ExactMatchTimeoutTest(BfRuntimeTest):
                                                      "SwitchIngress.hit"))
         logger.info("Done forming entries")
 
-        client_metadata = (("deadline_sec", "1"), ("deadline_nsec", "499999999"))
-        try:
-            forward_table.entry_add(target, key_list, data_list,  metadata=client_metadata)
-        except gc.BfruntimeRpcException as e:
-            if e.grpc_error_get().code() != grpc.StatusCode.DEADLINE_EXCEEDED:
-                logger.error("We expected the write request to timeout, but it didn't. Hence assert")
-                assert (0)
+        # Server setup counts toward the deadline. Retry only if it expired
+        # before the first entry was installed.
+        for deadline_ms in (50, 100, 200):
+            metadata = (("deadline_nsec", str(deadline_ms * 1000000)),)
+            try:
+                forward_table.entry_add(target, key_list, data_list, metadata=metadata)
+            except gc.BfruntimeRpcException as e:
+                if e.grpc_error_get().code() != grpc.StatusCode.DEADLINE_EXCEEDED:
+                    raise
             else:
-                logger.info("Write request timed out as expected")
-        finally:
-            self.clearTable(forward_table, target, num_entries)
+                self.fail("Expected the write to time out after %d ms" % deadline_ms)
+            finally:
+                installed = self.clearTable(forward_table, target)
+            logger.info("Installed %d entries before the %d ms deadline", installed, deadline_ms)
+            if installed:
+                self.assertLess(installed, num_entries)
+                return
+        self.fail("No entries were installed before any of the three deadlines")
 
 
 class ExactMatchEntryTgtTest(BfRuntimeTest):
