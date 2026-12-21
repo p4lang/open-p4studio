@@ -23,6 +23,7 @@ import os
 import json
 import six
 import subprocess
+from contextlib import ExitStack
 from ptf import config
 
 cur_dir = os.path.dirname(os.path.realpath(__file__))
@@ -45,3 +46,9 @@ def bring_port_up(port_num):
     veth_num = int(veth_idx)
     veth_pair = "veth%d" % (veth_num - 1)
     subprocess.check_call(['port_ifup', veth_pair])
+
+def restore_ports(ports, port_up=bring_port_up):
+    """Try every port before propagating a failure, in the original order."""
+    with ExitStack() as cleanup:
+        for port in reversed(list(ports)):
+            cleanup.callback(port_up, port)

@@ -3321,9 +3321,11 @@ class TestStfulSelTbl(pd_base_tests.ThriftInterfaceDataPlane):
             print(datetime.datetime.now(), "Flapping port", port)
             print("The following indexes should be turned off:", self.port_to_lag_tbl_idx_list[port])
             sys.stdout.flush()
-            take_port_down(port)
-            time.sleep(2*3) # Wait to ensure model notices the down event
-            bring_port_up(port) # Bring it back up so we don't accidently leave it down
+            try:
+                take_port_down(port)
+                time.sleep(2*3) # Wait to ensure model notices the down event
+            finally:
+                bring_port_up(port)
             #raw_input("Make port down then up")
 
             # Wait for pkt-gen to complete.

@@ -181,8 +181,7 @@ def ports_up(test, ports):
                    print("Port {} not coming up after 70s wait".format(port))
                    break
     else:
-        for port in ports:
-            bring_port_up(port)
+        restore_ports(ports)
         time.sleep(3)
 
 class TestRecirc(pd_base_tests.ThriftInterfaceDataPlane):
@@ -843,8 +842,10 @@ class TestPortDownAll(pd_base_tests.ThriftInterfaceDataPlane):
                 p_exp = simple_eth_packet(pktlen=pktlen, eth_dst=dmac)
                 pkt_lst.append(p_exp)
 
-            ports_down(self, ports_to_flap)
-            ports_up(self, ports_to_flap)
+            try:
+                ports_down(self, ports_to_flap)
+            finally:
+                ports_up(self, ports_to_flap)
 
             time.sleep(15)
 
@@ -1064,20 +1065,21 @@ class TestPortDown(pd_base_tests.ThriftInterfaceDataPlane):
             for eh in port_tbl_handles:
                 self.client.port_tbl_table_delete(hex_to_i32(sess_hdl), dev_id, hex_to_i32(eh))
 
-            ports_up(self, swports)
-
-            for aid in range(8):
+            try:
+                ports_up(self, swports)
+            finally:
+                for aid in range(8):
+                    for pipe in range(pipe_list_len):
+                        self.conn_mgr.pktgen_app_disable(sess_hdl, dev_tgt_[pipe], aid)
+                        app_enabled = self.conn_mgr.pktgen_app_enable_state_get(sess_hdl, dev_tgt_[pipe], aid)
+                        self.assertFalse(app_enabled)
                 for pipe in range(pipe_list_len):
-                    self.conn_mgr.pktgen_app_disable(sess_hdl, dev_tgt_[pipe], aid)
-                    app_enabled = self.conn_mgr.pktgen_app_enable_state_get(sess_hdl, dev_tgt_[pipe], aid)
-                    self.assertFalse(app_enabled)
-            for pipe in range(pipe_list_len):
-                for port in range(68,72):
-                    self.conn_mgr.pktgen_disable(sess_hdl, dev_id, make_port(pipe, port))
-                    enabled = self.conn_mgr.pktgen_enable_state_get(sess_hdl, dev_id, make_port(pipe, port))
-                    self.assertFalse(enabled)
+                    for port in range(68,72):
+                        self.conn_mgr.pktgen_disable(sess_hdl, dev_id, make_port(pipe, port))
+                        enabled = self.conn_mgr.pktgen_enable_state_get(sess_hdl, dev_id, make_port(pipe, port))
+                        self.assertFalse(enabled)
 
-            self.conn_mgr.client_cleanup(sess_hdl)
+                self.conn_mgr.client_cleanup(sess_hdl)
 
 class TestTimerOneShot(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
