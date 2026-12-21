@@ -167,7 +167,8 @@ class TestNegativeDuplicate(BfRuntimeTest):
         duplicate_add_error = False
         duplicate_add_error_p4_table = False
         try:
-            ports = random.sample(set(swports), len(swports)//2)
+            candidates = sorted(set(swports))
+            ports = random.sample(candidates, len(candidates)//2)
             logger.info("swports: %s", swports)
             logger.info("selected ports: %s ", ports)
             sid = BASE_SID_NORM
@@ -253,7 +254,8 @@ class TestMCast(BfRuntimeTest):
         try:
             # programming the multicast group
             # Group a will use at most half of the swports
-            ports_a = random.sample(set(swports), len(swports)//2)
+            candidates = sorted(set(swports))
+            ports_a = random.sample(candidates, len(candidates)//2)
             logger.info("swports: %s ", swports)
             logger.info("ports_a: %s ", ports_a)
 

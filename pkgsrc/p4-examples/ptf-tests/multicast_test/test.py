@@ -1157,6 +1157,7 @@ class TestYid(pd_base_tests.ThriftInterfaceDataPlane):
                 ing_src_ifid_entry_hdls.append(entry_hdl)
 
             # Send traffic again and nothing should be pruned
+            self.conn_mgr.complete_operations(sess_hdl)
             for port in port_list:
                 ifid = port_to_ifid[port]
                 yid  = ifid_to_yid[ifid]
@@ -1188,6 +1189,7 @@ class TestYid(pd_base_tests.ThriftInterfaceDataPlane):
             # Program the Global RID register to match the iRID and pruning
             # should happen again.
             self.mc.mc_set_global_rid(mc_sess_hdl, dev_id, hex_to_i16(0x4322))
+            self.mc.mc_complete_operations(mc_sess_hdl)
             for port in port_list:
                 ifid = port_to_ifid[port]
                 yid  = ifid_to_yid[ifid]
@@ -2004,17 +2006,18 @@ class TestLag(pd_base_tests.ThriftInterfaceDataPlane):
 
             for p in port_list:
                 t.sw_port_up(p)
-            for p in hw_down_ports:
-                t.set_port_up(p)
-            time.sleep(3)
-            for p in hw_down_ports:
-                t.clr_hw_port_down(p)
+            try:
+                restore_ports(hw_down_ports, t.set_port_up)
+            finally:
+                time.sleep(3)
+                for p in hw_down_ports:
+                    t.clr_hw_port_down(p)
 
-            t.disable_port_ff()
-            t.cleanUp()
+                t.disable_port_ff()
+                t.cleanUp()
 
-            self.conn_mgr.client_cleanup(sess_hdl)
-            self.mc.mc_destroy_session(mc_sess_hdl)
+                self.conn_mgr.client_cleanup(sess_hdl)
+                self.mc.mc_destroy_session(mc_sess_hdl)
 
 class TestEcmpDynamicTree(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
@@ -2591,19 +2594,21 @@ class TestBackup(pd_base_tests.ThriftInterfaceDataPlane):
                 self.client.ing_ipv4_mcast_table_delete(sess_hdl, dev_id, entry_hdl)
             if mct1 is not None:
                 mct1.cleanUp()
-            for p in port_list:
+            try:
                 if support_hw_port_flap:
-                    t.set_port_up(p)
-                t.clr_backup_port(p)
-                t.sw_port_up(p)
-                t.clr_hw_port_down(p)
-            time.sleep(3)
+                    restore_ports(port_list, t.set_port_up)
+            finally:
+                for p in port_list:
+                    t.clr_backup_port(p)
+                    t.sw_port_up(p)
+                    t.clr_hw_port_down(p)
+                time.sleep(3)
 
-            t.disable_backup_ports()
-            t.cleanUp()
+                t.disable_backup_ports()
+                t.cleanUp()
 
-            self.conn_mgr.client_cleanup(sess_hdl)
-            self.mc.mc_destroy_session(mc_sess_hdl)
+                self.conn_mgr.client_cleanup(sess_hdl)
+                self.mc.mc_destroy_session(mc_sess_hdl)
 
 
 
