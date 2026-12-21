@@ -166,23 +166,14 @@ static inline int skb_mac_offset(const struct sk_buff *skb)
 #endif /* (RHEL_RELEASE_CODE) */
 #endif
 
-static inline bf_cpuif_info_t *bf_cpuif_ndev_lookup(const char *name)
+static bf_cpuif_info_t *bf_cpuif_ndev_lookup(const struct net_device *dev)
 {
-	bf_cpuif_info_t *cpuif_info = NULL;
-
-        if (!name) {
-            knet_debug(KERN_ERR, &bf_knet->dev,
-                "%s:%s:%d::Netdev name should not have been null\n",
-                KBUILD_MODNAME, __func__, __LINE__);
-            return NULL;        
-        } 
+	bf_cpuif_info_t *cpuif_info;
 
 	list_for_each_entry_rcu(cpuif_info, &_device_list, list)
 	{
-		if (cpuif_info->cpuif_netdev &&
-	            !strcmp((cpuif_info->cpuif_netdev->name), name)) {
+		if (cpuif_info->cpuif_netdev == dev)
 			return cpuif_info;
-		}
 	}
 
 	return NULL;
@@ -290,7 +281,7 @@ int bf_knet_rcv(struct sk_buff *skb, struct net_device *dev1,
 	ppacket("bf_knet_rcv: Packet received", skb);
 
 	rcu_read_lock();
-	cpuif_info = bf_cpuif_ndev_lookup(dev1->name);
+	cpuif_info = bf_cpuif_ndev_lookup(dev1);
 	if (cpuif_info == NULL) {
 		knet_debug(
 		    KERN_WARNING, &dev1->dev,
@@ -634,7 +625,7 @@ _bf_knet_change_mtu(struct net_device *netdev, int new_mtu)
         if (cpuif_info->cpuif_netdev) {
             list_for_each_entry_rcu(priv, &cpuif_info->hostif_kndev_list, list)
             {
-                if (!strcmp(netdev->name, priv->hostif_knetdev->name)) {
+                if (priv->hostif_knetdev == netdev) {
                     if ((new_mtu > cpuif_info->cpuif_netdev->mtu)) {
                         printk(KERN_ERR DRV_NAME ": Host interface %s mtu size "
                                             "should be less than or equal to "
@@ -740,6 +731,7 @@ static struct net_device *bf_knet_kndev_create(const char *name)
 	}
 
 	strscpy(knetdev->name, name, sizeof(knetdev->name));
+	dev_net_set(knetdev, dev_net(bf_knet));
 
 	knetdev->netdev_ops = &bf_knet_ndev_ops;
 	knetdev->ethtool_ops = &bf_knet_ethtool_ops;
@@ -778,24 +770,20 @@ err_register:
 	return NULL;
 }
 
+static bool bf_knet_cpuif_visible(const bf_cpuif_info_t *cpuif_info)
+{
+	return net_eq(dev_net(cpuif_info->cpuif_netdev), dev_net(bf_knet));
+}
+
 static bf_cpuif_info_t *bf_knet_cpuif_id_lookup(uint64_t cpuif_id)
 {
-	bf_cpuif_info_t *cpuif_info = NULL;
-	bf_cpuif_info_t *cpuif_info_temp = NULL;
-	int found = 0;
+	bf_cpuif_info_t *cpuif_info;
 
-	list_for_each_entry_safe(cpuif_info, cpuif_info_temp, &_device_list,
-				 list)
-	{
-		if (cpuif_info->cpuif_id == cpuif_id) {
-			found = 1;
-			break;
-		}
-	}
-	if (found == 1)
-		return cpuif_info;
-	else
-		return NULL;
+	list_for_each_entry(cpuif_info, &_device_list, list)
+		if (cpuif_info->cpuif_id == cpuif_id &&
+		    bf_knet_cpuif_visible(cpuif_info))
+			return cpuif_info;
+	return NULL;
 }
 
 void bf_knet_hostif_kndev_add(bf_knet_msg_hostif_kndev_add_t *msg)
@@ -961,7 +949,7 @@ void bf_knet_cpuif_ndev_add(bf_knet_msg_cpuif_ndev_add_t *msg)
 
 	// Call to dev_get_by_name inc refcnt for cpuif_netdev. This reference
 	// is released when this interface is removed from KNET
-	cpuif_netdev = dev_get_by_name(&init_net, msg->cpuif_netdev_name);
+	cpuif_netdev = dev_get_by_name(dev_net(bf_knet), msg->cpuif_netdev_name);
 	if (!cpuif_netdev) {
 		knet_debug(KERN_ERR, &bf_knet->dev,
 			   "%s:%s:%d::Failed to add cpuif_netdev: No "
@@ -1056,31 +1044,22 @@ err_ndev_not_found:
 	return;
 }
 
-void bf_knet_cpuif_ndev_delete(bf_knet_msg_cpuif_ndev_delete_t *msg)
+/* The ioctl, netdevice notifier and module exit all hold RTNL here. */
+static void bf_knet_cpuif_remove(bf_cpuif_info_t *cpuif_info)
 {
-	bf_cpuif_info_t *cpuif_info = NULL;
 	bf_knet_rx_filter_info_t *filter_info = NULL;
 	bf_knet_rx_filter_info_t *filter_next = NULL;
 	bf_knet_tx_action_t *kact;
 	bf_knet_priv_t *priv = NULL;
 	bf_knet_priv_t *priv_temp = NULL;
 
-	cpuif_info = bf_knet_cpuif_id_lookup(msg->hdr.knet_cpuif_id);
-	if (cpuif_info == NULL) {
-		knet_debug(KERN_ERR, &bf_knet->dev,
-			   "%s:%s:%d::Failed to delete cpuif_netdev:No "
-			   "cpuif_netdev with id %llu found\n",
-			   KBUILD_MODNAME, __func__, __LINE__,
-			   msg->hdr.knet_cpuif_id);
-		msg->hdr.status = BF_KNET_E_CPUIF_NOT_FOUND;
-		return;
-	}
-
+	/* Unlink first because unregistering a KNET device calls the notifier. */
 	list_del_rcu(&cpuif_info->list);
 	synchronize_rcu();
 	dev_remove_pack(&cpuif_info->device_proto);
 
-	unregister_netdevice(cpuif_info->cpuif_knetdev);
+	if (cpuif_info->cpuif_knetdev->reg_state == NETREG_REGISTERED)
+		unregister_netdevice(cpuif_info->cpuif_knetdev);
 
 	list_for_each_entry_safe(filter_info, filter_next,
 				 &cpuif_info->bf_knet_rx_pf_list, list)
@@ -1112,17 +1091,25 @@ void bf_knet_cpuif_ndev_delete(bf_knet_msg_cpuif_ndev_delete_t *msg)
 		knet_debug(KERN_INFO, &bf_knet->dev,
 			   "%s::cpuif_netdev delete: Unregistering %s\n",
 			   KBUILD_MODNAME, priv->hostif_knetdev->name);
-		unregister_netdevice(priv->hostif_knetdev);
+		if (priv->hostif_knetdev->reg_state == NETREG_REGISTERED)
+			unregister_netdevice(priv->hostif_knetdev);
 	}
 
-	// Return back netdev reference obtained when netdev was added to KNET
-	if (cpuif_info->cpuif_netdev) {
-		dev_put(cpuif_info->cpuif_netdev);
-	}
-
+	dev_put(cpuif_info->cpuif_netdev);
 	kfree(cpuif_info);
+}
+
+void bf_knet_cpuif_ndev_delete(bf_knet_msg_cpuif_ndev_delete_t *msg)
+{
+	bf_cpuif_info_t *cpuif_info;
+
+	cpuif_info = bf_knet_cpuif_id_lookup(msg->hdr.knet_cpuif_id);
+	if (!cpuif_info) {
+		msg->hdr.status = BF_KNET_E_CPUIF_NOT_FOUND;
+		return;
+	}
+	bf_knet_cpuif_remove(cpuif_info);
 	msg->hdr.status = BF_KNET_E_NONE;
-	return;
 }
 
 int cmp_mutation(const void *a, const void *b)
@@ -1700,7 +1687,9 @@ bf_knet_get_cpuif_cnt(bf_knet_msg_obj_cnt_get_t *msg)
 	bf_cpuif_info_t *cpuif_info;
 	bf_knet_count_t count = 0;
 
-	list_for_each_entry_rcu(cpuif_info, &_device_list, list) { count++; }
+	list_for_each_entry(cpuif_info, &_device_list, list)
+		if (bf_knet_cpuif_visible(cpuif_info))
+			count++;
 	msg->hdr.status = BF_KNET_E_NONE;
 	return count;
 }
@@ -2104,6 +2093,8 @@ void bf_knet_cpuif_list_get(bf_knet_msg_cpuif_list_get_t *msg)
 	addr = (void __user *)(msg->cpuif_list);
 	list_for_each_entry_rcu(cpuif_info, &_device_list, list)
 	{
+		if (!bf_knet_cpuif_visible(cpuif_info))
+			continue;
 		if (count < size) {
 			if (copy_to_user(
 				(void *)(unsigned long)addr + id_offset,
@@ -2267,12 +2258,21 @@ int bf_knet_handle_cmd_req(bf_knet_msg_t *kmsg)
 	return err;
 }
 
-int _bf_knet_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+static int _bf_knet_ioctl(struct net_device *dev, struct ifreq *ifr,
+			  void __user *addr, int cmd)
+#else
+static int _bf_knet_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
+#endif
 {
 	bf_knet_msg_t kmsg;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 	void __user *addr = (void __user *)ifr->ifr_ifru.ifru_data;
+#endif
 	int err = -EFAULT;
 
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!atomic_read(&module_initialized)) {
 		return -EFAULT;
 	}
@@ -2305,7 +2305,11 @@ void bf_knet_setup(struct net_device *dev) {}
 
 /* Operations for the bf_knet module */
 static const struct net_device_ops bf_knet_ops = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+    .ndo_siocdevprivate = _bf_knet_ioctl,
+#else
     .ndo_do_ioctl = _bf_knet_ioctl,
+#endif
 };
 
 static void knet_set_msglevel(struct net_device *dev, u32 value)
@@ -2335,7 +2339,7 @@ bf_knet_change_host_mtu(struct net_device *netdev)
 
     list_for_each_entry_rcu(cpuif_info, &_device_list, list)
     {
-        if (!strcmp(cpuif_info->cpuif_netdev->name, netdev->name)) {
+        if (cpuif_info->cpuif_netdev == netdev) {
             list_for_each_entry_rcu(priv, &cpuif_info->hostif_kndev_list, list)
             {
                 if (priv->hostif_knetdev->mtu > priv->cpuif_netdev->mtu) {
@@ -2356,8 +2360,15 @@ bf_knet_device_event(struct notifier_block *this,
 {
     struct net_device *netdev = netdev_notifier_info_to_dev(ptr);
 
-    /* Only look at sockets that are using this specific device. */
+    bf_cpuif_info_t *cpuif_info;
+
     switch (event) {
+    case NETDEV_UNREGISTER:
+        /* Release the reference before the kernel waits for users to exit. */
+        while ((cpuif_info = bf_cpuif_ndev_lookup(netdev)))
+            bf_knet_cpuif_remove(cpuif_info);
+        break;
+
     case NETDEV_CHANGEMTU:
         bf_knet_change_host_mtu(netdev);
         break;
@@ -2412,7 +2423,11 @@ static int __init bfknet_init(void)
 		goto err_register;
 	}
 
-	register_netdevice_notifier(&bf_knet_notifier);
+	err = register_netdevice_notifier(&bf_knet_notifier);
+	if (err) {
+		unregister_netdev(bf_knet);
+		goto err_register;
+	}
 	printk(KERN_INFO DRV_NAME ": module loaded successfully");
 
 	atomic_set(&module_initialized, 1);
@@ -2425,95 +2440,19 @@ err_register:
 
 static void __exit bfknet_exit(void)
 {
-
 	bf_cpuif_info_t *cpuif_info;
-	bf_knet_rx_filter_info_t *filter_info = NULL;
-	bf_knet_rx_filter_info_t *filter_next = NULL;
-	bf_knet_tx_action_t *kact;
-	bf_knet_priv_t *priv = NULL;
-	bf_knet_priv_t *priv_temp = NULL;
 
 	printk(KERN_INFO DRV_NAME ": module unloading ...");
 
-	/* This lock ensures that no writers (ioctl) is currently
-	under concurrent execution */
 	rtnl_lock();
 	atomic_set(&module_initialized, 0);
-	/* We release the lock now as any new ioctls will find
-	module as unitialized and return */
+	while (!list_empty(&_device_list)) {
+		cpuif_info = list_first_entry(&_device_list, bf_cpuif_info_t, list);
+		bf_knet_cpuif_remove(cpuif_info);
+	}
 	rtnl_unlock();
 
 	unregister_netdevice_notifier(&bf_knet_notifier);
-	while (!list_empty(&_device_list)) {
-		cpuif_info =
-		    list_entry(_device_list.next, bf_cpuif_info_t, list);
-
-		list_del_rcu(&cpuif_info->list);
-		synchronize_rcu();
-		knet_debug(KERN_INFO, &bf_knet->dev,
-			   "%s::KNET context for "
-			   "cpuif_netdev %s being deleted\n",
-			   KBUILD_MODNAME, cpuif_info->cpuif_netdev->name);
-		dev_remove_pack(&cpuif_info->device_proto);
-
-		knet_debug(KERN_INFO, &bf_knet->dev, "%s::Unregistering %s\n",
-			   KBUILD_MODNAME, cpuif_info->cpuif_netdev->name);
-		unregister_netdev(cpuif_info->cpuif_knetdev);
-
-		knet_debug(KERN_INFO, &bf_knet->dev,
-			   "%s::Deleting all Rx packet "
-			   "filters for cpuif_netdev %s\n",
-			   KBUILD_MODNAME, cpuif_info->cpuif_netdev->name);
-		list_for_each_entry_safe(filter_info, filter_next,
-					 &cpuif_info->bf_knet_rx_pf_list, list)
-		{
-			list_del_rcu(&filter_info->list);
-			synchronize_rcu();
-			knet_debug(
-			    KERN_INFO, &bf_knet->dev,
-			    "%s:: Deleting filter with id %llu, priority %d\n",
-			    KBUILD_MODNAME,
-			    filter_info->rx_filter.spec.filter_id,
-			    filter_info->rx_filter.spec.priority);
-			if (filter_info->rx_filter.action.count > 0)
-				kfree(
-				    filter_info->rx_filter.action.pkt_mutation);
-			kfree(filter_info);
-		}
-
-		knet_debug(KERN_INFO, &bf_knet->dev,
-			   "%s::Deleting all "
-			   "hostif_knetdevs for cpuif_netdev %s\n",
-			   KBUILD_MODNAME, cpuif_info->cpuif_netdev->name);
-		list_for_each_entry_safe(priv, priv_temp,
-					 &cpuif_info->hostif_kndev_list, list)
-		{
-			list_del_rcu(&priv->list);
-			synchronize_rcu();
-			if (priv->tx_action != NULL) {
-				/* Free up memory allocated for tx_action */
-				kact = priv->tx_action;
-				rcu_assign_pointer(priv->tx_action, NULL);
-				synchronize_rcu();
-				if (kact->count > 0)
-					kfree(kact->pkt_mutation);
-				kfree(kact);
-			}
-			knet_debug(KERN_INFO, &bf_knet->dev,
-				   "%s::Unregistering %s\n", KBUILD_MODNAME,
-				   priv->hostif_knetdev->name);
-			unregister_netdev(priv->hostif_knetdev);
-		}
-		// Return back netdev reference obtained when netdev was added
-		// to KNET
-		if (cpuif_info->cpuif_netdev) {
-			dev_put(cpuif_info->cpuif_netdev);
-		}
-		kfree(cpuif_info);
-	}
-	knet_debug(KERN_INFO, &bf_knet->dev,
-		   "%s::KNET context successfully deleted\n", KBUILD_MODNAME);
-
 	unregister_netdev(bf_knet);
 	free_netdev(bf_knet);
 
