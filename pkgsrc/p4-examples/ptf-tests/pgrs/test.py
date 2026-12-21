@@ -184,6 +184,14 @@ def ports_up(test, ports):
         restore_ports(ports)
         time.sleep(3)
 
+def restore_pgr_ports(test, sess_hdl, pipes, speed_10g):
+    # Restore the Ethernet CPU port before adding ports 64-67 back to pipe 0.
+    # The driver cannot change the group's mode while any of its ports exist.
+    test.conn_mgr.recirculation_disable(sess_hdl, dev_id, 64)
+    for pipe in pipes:
+        for port in range(64, 72):
+            test.devport_mgr.devport_mgr_add_port(dev_id, make_port(pipe, port), speed_10g, 0)
+
 class TestRecirc(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, mod_name, prefix)
@@ -294,12 +302,11 @@ class TestRecirc(pd_base_tests.ThriftInterfaceDataPlane):
                 self.devport_mgr.devport_mgr_add_port(dev_id, make_port(3,71), speed_25g, 0)
                 added_ports.append(make_port(3,71))
 
-            # Program tables to snake a packet from port zero through all the
-            # port group 16 ports and then send it back out port zero.
-            p1 = swports[0]
-            p2 = swports[-1]
-            p1_dt = DevTarget_t(dev_id, port_to_pipe(swports[0]))
-            p2_dt = DevTarget_t(dev_id, port_to_pipe(swports[-1]))
+            # The recirculation path uses local ports 64 through 71.
+            endpoints = [p for p in swports if port_to_pipe_local_port(p) < 64]
+            p1, p2 = endpoints[0], endpoints[-1]
+            p1_dt = DevTarget_t(dev_id, port_to_pipe(p1))
+            p2_dt = DevTarget_t(dev_id, port_to_pipe(p2))
 
             if 3 in pipe_list:
                 port_tbl_add(self, port_tbl_handles, sess_hdl, p1_dt,      p1,  64, 1, 0)
@@ -379,12 +386,9 @@ class TestRecirc(pd_base_tests.ThriftInterfaceDataPlane):
                 #sys.stdout.flush()
                 self.devport_mgr.devport_mgr_remove_port(dev_id, p)
 
-            # Add the ports back as 10g ports since that is how they started.
             print("Adding back ports in 10g mode")
             sys.stdout.flush()
-            for pipe in range(pipe_list_len):
-                for port in range(64,72):
-                    self.devport_mgr.devport_mgr_add_port(dev_id, make_port(pipe, port), speed_10g, 0)
+            restore_pgr_ports(self, sess_hdl, pipe_list, speed_10g)
 
             print("Cleaning up port table")
             sys.stdout.flush()
@@ -544,10 +548,7 @@ class TestRecircLocal(pd_base_tests.ThriftInterfaceDataPlane):
                 self.devport_mgr.devport_mgr_remove_port(dev_id, 454)
                 self.devport_mgr.devport_mgr_remove_port(dev_id, 455)
 
-            # Add the ports back as 10g ports since that is how they started.
-            for pipe in range(pipe_list_len):
-                for port in range(64,72):
-                    self.devport_mgr.devport_mgr_add_port(dev_id, make_port(pipe, port), speed_10g, 0)
+            restore_pgr_ports(self, sess_hdl, pipe_list, speed_10g)
 
             for eh in port_tbl_handles:
                 self.client.port_tbl_table_delete(hex_to_i32(sess_hdl), dev_id, hex_to_i32(eh))
@@ -743,16 +744,13 @@ class TestRecircAll(pd_base_tests.ThriftInterfaceDataPlane):
             for port in recirc_ports:
                 self.devport_mgr.devport_mgr_remove_port(dev_id, port)
 
-            # Add the ports back as 10g ports since that is how they started.
             for pipe in range(pipe_list_len):
                 for port in range(64,72):
                     try:
                         self.devport_mgr.devport_mgr_remove_port(dev_id, make_port(pipe, port))
                     except InvalidDevportMgrOperation as e:
                         pass
-            for pipe in range(pipe_list_len):
-                for port in range(64,72):
-                    self.devport_mgr.devport_mgr_add_port(dev_id, make_port(pipe, port), speed_10g, 0)
+            restore_pgr_ports(self, sess_hdl, pipe_list, speed_10g)
 
             for eh in port_tbl_handles:
                 self.client.port_tbl_table_delete(hex_to_i32(sess_hdl), dev_id, hex_to_i32(eh))
@@ -1535,8 +1533,9 @@ class TestPattern(pd_base_tests.ThriftInterfaceDataPlane):
             enabled = self.conn_mgr.pktgen_enable_state_get(shdl, dev_id, 196)
             self.assertTrue(enabled)
 
-            # Packet comes in port 0, sent to recirc port 196
-            iport = swports[0]
+            # The packet generator already uses ingress port 130. Keep the
+            # trigger port distinct from it and from both output ports.
+            iport = next(p for p in swports if p not in (130, swports[1], swports[2]))
             ipipe = port_to_pipe(iport)
             port_tbl_add(self, port_tbl_handles, sess_hdl, DevTarget_t(dev_id, ipipe), iport, 196, 1, 0)
 
