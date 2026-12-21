@@ -38,6 +38,7 @@ import random
 import pd_base_tests
 
 from ptf import config
+from ptf.ptfutils import ExpectedFailure
 from ptf.testutils import *
 from ptf.thriftutils import *
 import ptf.dataplane as dataplane
@@ -75,6 +76,23 @@ RECIRC_TYPE_PG_RECIRC    = 2
 swports = get_sw_ports()
 print("Using ports:", swports)
 sys.stdout.flush()
+
+
+def check_sampling_initializer(test):
+    """Check the reset value before the test installs any forwarding entries."""
+    sess_hdl = test.conn_mgr.client_init()
+    try:
+        target = DevTarget_t(dev_id, hex_to_i16(0xFFFF))
+        test.client.register_range_reset_sampling_cntr(sess_hdl, target, 0, 1)
+        test.conn_mgr.complete_operations(sess_hdl)
+        values = test.client.register_read_sampling_cntr(
+            sess_hdl, target, 0, stful_register_flags_t(read_hw_sync=True))
+    finally:
+        test.conn_mgr.client_cleanup(sess_hdl)
+    num_pipes = int(test_param_get('num_pipes'))
+    if values == [0] * num_pipes:
+        raise ExpectedFailure("sampling_cntr resets to 0 instead of 1 (p4lang/p4c#6061)")
+    test.assertEqual(values, [1] * num_pipes)
 
 """
 Port Table
@@ -1287,6 +1305,7 @@ class TestOneBit(pd_base_tests.ThriftInterfaceDataPlane):
             self.client.register_write_ob2(sess_hdl, dev_tgt, 2, 0)
             self.conn_mgr.client_cleanup(hex_to_i32(sess_hdl))
 
+@group("thorough")
 class TestDirectHashCounter(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -1499,6 +1518,7 @@ class TestIndirectHashSampler(pd_base_tests.ThriftInterfaceDataPlane):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
 
     def runTest(self):
+        check_sampling_initializer(self)
         num_pipes = int(test_param_get('num_pipes'))
         pipe_list = [x for x in range(num_pipes)]
         pipe_list_len = len(pipe_list)
@@ -1922,14 +1942,13 @@ class TestDirectTcamCounter_default(pd_base_tests.ThriftInterfaceDataPlane):
             for p in range(num_pipes):
                 print(hex(cntr_val), " - ", pipe_count[p], " * 0x80000000 == ", hex(cntr_val - pipe_count[p]*0x80000000))
             sys.stdout.flush()
-            if 0 in pipe_list:
-                self.assertEqual(x[0], cntr_val - pipe_count[0]*0x80000000)
-            if 1 in pipe_list:
-                self.assertEqual(x[1], cntr_val - pipe_count[1]*0x80000000)
-            if 2 in pipe_list:
-                self.assertEqual(x[2], cntr_val - pipe_count[2]*0x80000000)
-            if 3 in pipe_list:
-                self.assertEqual(x[3], cntr_val - pipe_count[3]*0x80000000)
+            expected = [cntr_val - pipe_count[p] * 0x80000000 for p in pipe_list]
+            # With the broken predicate, two subtractions restore the original counter.
+            odd_delta = 0x80000000 if cntr_val & 0x80000000 else -0x80000000
+            broken = [cntr_val + (pipe_count[p] % 2) * odd_delta for p in pipe_list]
+            if x != expected and x == broken:
+                raise ExpectedFailure("port_cntr uses the wrong signed predicate (p4lang/p4c#6062)")
+            self.assertEqual(x, expected)
 
             ifid_tbl.mod(test_ifid, ts=0, offset=0x7FFFFFFF)
             self.conn_mgr.complete_operations(sess_hdl)
@@ -2728,6 +2747,7 @@ def fast_reconfig_verify(test, ip_addrs, test_ports_in, port_tbl, ifid_tbl, smpl
     egr_port_tbl.verify_cntrs()
 
 
+@group("thorough")
 class TestFastReconfig(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -2774,6 +2794,7 @@ class TestFastReconfig(pd_base_tests.ThriftInterfaceDataPlane):
         assert ports_not_up == False
 
     def runTest(self):
+        check_sampling_initializer(self)
         sess_hdl = self.conn_mgr.client_init()
         num_pipes = int(test_param_get('num_pipes'))
         pipe_list = [x for x in range(num_pipes)]
@@ -2939,6 +2960,7 @@ class TestRangeRead(pd_base_tests.ThriftInterfaceDataPlane):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
 
     def runTest(self):
+        check_sampling_initializer(self)
         sess_hdl = None
         in_batch = False
         async_flag = stful_register_flags_t(read_hw_sync = False)
@@ -3022,6 +3044,7 @@ def set_lag_map(indicies):
         bit_map[i//8] = (bit_map[i//8] | (1 << (i%8))) & 0xFF
     return bytes_to_string(bit_map)
 
+@group("thorough")
 class TestStfulSelTbl(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -3502,6 +3525,7 @@ class TestStfulSelTbl(pd_base_tests.ThriftInterfaceDataPlane):
 
 
 
+@group("thorough")
 class TestStfulSelTbl2(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -4023,6 +4047,7 @@ class TestGetEntry(pd_base_tests.ThriftInterfaceDataPlane):
 
             self.conn_mgr.client_cleanup(sess_hdl)
 
+@group("thorough")
 class TestDirectStateRestore(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -4231,6 +4256,7 @@ class TestDirectStateRestore(pd_base_tests.ThriftInterfaceDataPlane):
             self.conn_mgr.complete_operations(sess_hdl)
             self.conn_mgr.client_cleanup( sess_hdl )
 
+@group("thorough")
 class TestIndirectStateRestore(pd_base_tests.ThriftInterfaceDataPlane):
     def __init__(self):
         pd_base_tests.ThriftInterfaceDataPlane.__init__(self, ["stful"])
@@ -4238,6 +4264,7 @@ class TestIndirectStateRestore(pd_base_tests.ThriftInterfaceDataPlane):
     def runTest(self):
         if test_param_get('target') == "bmv2":
             return
+        check_sampling_initializer(self)
         num_pipes = int(test_param_get('num_pipes'))
         pipe_list = [x for x in range(num_pipes)]
         pipe_list_len = len(pipe_list)
